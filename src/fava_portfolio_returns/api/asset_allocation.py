@@ -19,11 +19,13 @@ from fava_portfolio_returns.api.asset_allocation_core import LoadedConfig
 from fava_portfolio_returns.api.asset_allocation_core import PortfolioConfig
 from fava_portfolio_returns.api.asset_allocation_core import bucket_commodities
 from fava_portfolio_returns.api.asset_allocation_core import compile_account_patterns
+from fava_portfolio_returns.api.asset_allocation_core import iter_nodes
 from fava_portfolio_returns.api.asset_allocation_core import load_config
 from fava_portfolio_returns.api.asset_allocation_core import minimal_split
 from fava_portfolio_returns.api.asset_allocation_core import proportional_split
 from fava_portfolio_returns.api.asset_allocation_core import resolve_band
 from fava_portfolio_returns.api.asset_allocation_core import resolve_item_thresholds
+from fava_portfolio_returns.api.asset_allocation_core import resolve_node_thresholds
 from fava_portfolio_returns.api.asset_allocation_core import target_sum
 from fava_portfolio_returns.core.pricer import CurrencyConversionException
 from fava_portfolio_returns.core.pricer import Pricer
@@ -182,31 +184,43 @@ def report_portfolio_classes(
 ) -> dict:
     """Build the by-asset-class sub-report for a single portfolio.
 
-    Each held commodity is bucketed into its most-specific configured class.
-    Under each class, concrete per-commodity buy/sell suggestions are computed;
-    in aggregate they close the class's gap (proportional to current value by
-    default; by fewest commodities with `minimize`, which is where
-    `commodity_thresholds` bound the individual trades). `thresholds` gives the
-    divergence threshold of each configured class.
+    The classes form a tree (see `asset_allocation_core`), reported in pre-order: each
+    row names its node `id`, its `parent` (None for a top-level class) and its `depth`.
+    Each held commodity is bucketed into its most-specific configured leaf class.
+    Under each leaf, concrete per-commodity buy/sell suggestions are computed; in
+    aggregate they close the class's gap (proportional to current value by default;
+    by fewest commodities with `minimize`, which is where `commodity_thresholds` bound
+    the individual trades). A group row (a class split into sub-classes) sums up its
+    leaves and suggests no trades of its own: its leaves' trades close its gap.
+    `thresholds` gives the divergence threshold of each node, by node id (see
+    `resolve_node_thresholds`); a group row is flagged like any other.
     """
-    targets = list(config.class_targets)
     total_value = sum(values.values(), ZERO)
-    members, unconfigured = bucket_commodities(values, asset_classes, targets)
+    members, unconfigured = bucket_commodities(
+        values, asset_classes, list(config.class_targets)
+    )
+    class_values = {
+        asset_class: sum(held.values(), ZERO) for asset_class, held in members.items()
+    }
 
     classes = []
     diverged = False
-    for asset_class in targets:
-        target_pct = config.class_targets[asset_class]
-        holdings = members[asset_class]
-        cur_value = sum(holdings.values(), ZERO)
-        cur_pct, dev_pct, dev_value = _deviation(cur_value, target_pct, total_value)
-        over = abs(dev_pct) > thresholds[asset_class]
+    parents: dict[str, str] = {}
+    for node, depth in iter_nodes(config.class_nodes()):
+        for child in node.children:
+            parents[child.node_id] = node.node_id
+        cur_value = node.value(class_values)
+        cur_pct, dev_pct, dev_value = _deviation(
+            cur_value, node.target_pct, total_value
+        )
+        over = abs(dev_pct) > thresholds[node.node_id]
         diverged = diverged or over
 
-        # per-commodity rebalance breakdown for this class
+        # per-commodity rebalance breakdown, for a leaf class
         member_trades = []
         shortfall = ZERO
-        if ZERO not in (dev_value, cur_value):
+        if node.is_leaf and ZERO not in (dev_value, cur_value):
+            holdings = members[node.asset_class]
             if minimize:
                 shares, shortfall = minimal_split(
                     dev_value,
@@ -229,20 +243,26 @@ def report_portfolio_classes(
 
         classes.append(
             {
-                "assetClass": asset_class,
-                "targetPct": target_pct,
+                "id": node.node_id,
+                "parent": parents.get(node.node_id),
+                "depth": depth,
+                "isGroup": not node.is_leaf,
+                "catchAll": node.catch_all,
+                "assetClass": node.asset_class,
+                "targetPct": node.target_pct,
                 "currentPct": cur_pct,
                 "value": cur_value,
                 "devPct": dev_pct,
                 "devValue": dev_value,
                 "over": over,
                 "members": member_trades,
-                "noHoldings": cur_value == ZERO,
+                "noHoldings": node.is_leaf and cur_value == ZERO,
                 "shortfall": shortfall,
-                "thresholdPct": thresholds[asset_class],
+                "thresholdPct": thresholds[node.node_id],
             }
         )
 
+    # over the leaves, which partition the targets; the group sums are checked on load
     total_target, target_sum_ok = target_sum(config.class_targets)
     return {
         "diverged": diverged,
@@ -280,9 +300,9 @@ def asset_allocation_report(
     depending on which target blocks it defines. `default_band` is the
     file-level divergence band, applying to the portfolios that do not tighten
     it; each individual target may tighten the portfolio's in turn, and every
-    band is worked out against its own target (see `resolve_band` and
-    `resolve_item_thresholds`). `cash_currencies` is passed on to
-    `portfolio_holdings`.
+    band is worked out against its own target (see `resolve_band`,
+    `resolve_item_thresholds` and `resolve_node_thresholds`). `cash_currencies`
+    is passed on to `portfolio_holdings`.
     """
     asset_classes = asset_classes or {}
     names = names or {}
@@ -293,7 +313,7 @@ def asset_allocation_report(
         )
         band = resolve_band(config, default_band)
         commodity_thresholds = resolve_item_thresholds(config, "commodity", band)
-        class_thresholds = resolve_item_thresholds(config, "class", band)
+        class_thresholds = resolve_node_thresholds(config, band)
         report: dict[str, Any] = {
             "name": config.name,
             "accounts": config.accounts,

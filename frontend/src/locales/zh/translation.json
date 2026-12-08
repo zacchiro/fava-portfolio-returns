@@ -1,6 +1,7 @@
 {
   "(no current holdings in this class)": "",
   "(short {{amount}} — cannot reconcile within the commodity ±threshold)": "",
+  "{{assetClass}} (other)": "",
   "{{metricName}} (rolling 1y)": "{{metricName}}（滚动1年）",
   "{{portfolio}} (by class)": "",
   "{{portfolio}} (by commodity)": "",

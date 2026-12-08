@@ -1,6 +1,7 @@
 from decimal import Decimal
 
 import pytest
+import yaml
 from beancount import loader
 from beancount.core import prices
 from beancount.core.data import Commodity
@@ -11,6 +12,7 @@ from fava_portfolio_returns.api.asset_allocation import load_asset_allocation_co
 from fava_portfolio_returns.api.asset_allocation_core import Band
 from fava_portfolio_returns.api.asset_allocation_core import PortfolioConfig
 from fava_portfolio_returns.api.asset_allocation_core import commodity_asset_classes
+from fava_portfolio_returns.api.asset_allocation_core import parse_config
 from fava_portfolio_returns.core.pricer import Pricer
 
 LEDGER = """
@@ -322,6 +324,90 @@ def test_both_reports_present():
     )
     assert report["commodityReport"] is not None
     assert report["classReport"] is not None
+
+
+NESTED = """
+portfolios:
+  - name: nested
+    accounts: ["Assets:Broker:"]
+    allocation:
+      classes:
+        - asset-class: stocks
+          target: 60%
+          classes:
+            - {asset-class: "stocks:factors", target: 1/2}
+            - {asset-class: stocks, target: rest}
+        - {asset-class: bonds, target: 40%}
+"""
+
+
+def build_nested_report(text=NESTED):
+    entries, pricer, names = _load()
+    configs = parse_config(yaml.safe_load(text)).portfolios
+    reports = asset_allocation_report(
+        entries,
+        pricer,
+        configs,
+        "USD",
+        entries[-1].date,
+        asset_classes=commodity_asset_classes(entries, "asset-class"),
+        names=names,
+    )
+    return reports[0]["classReport"]
+
+
+def test_class_report_rows_follow_the_class_tree():
+    # AAA (stocks) = 120 lands in the catch-all, BBB (bonds) = 80; total 200
+    rows = build_nested_report()["classes"]
+    assert [
+        (row["id"], row["parent"], row["depth"], row["isGroup"], row["catchAll"])
+        for row in rows
+    ] == [
+        ("stocks", None, 0, True, False),
+        ("stocks/stocks:factors", "stocks", 1, False, False),
+        ("stocks/stocks", "stocks", 1, False, True),
+        ("bonds", None, 0, False, False),
+    ]
+    assert [row["targetPct"] for row in rows] == [60, 30, 30, 40]
+    assert [row["value"] for row in rows] == [120, 0, 120, 80]
+
+
+def test_class_report_group_rows_sum_up_their_leaves():
+    report = build_nested_report()
+    by_id = {row["id"]: row for row in report["classes"]}
+    stocks = by_id["stocks"]
+    # 60% held against 60%: on target as a whole, however its leaves diverge
+    assert stocks["currentPct"] == 60
+    assert stocks["devValue"] == 0
+    assert stocks["over"] is False
+    # a group suggests no trades: its leaves' trades close its gap
+    assert stocks["members"] == []
+    assert stocks["noHoldings"] is False
+    assert stocks["thresholdPct"] == 5  # min(5, 25% of 60)
+    # the catch-all is 60% against 30%: sell 60 of AAA
+    catch_all = by_id["stocks/stocks"]
+    assert catch_all["over"] is True
+    assert [(m["commodity"], m["tradeValue"]) for m in catch_all["members"]] == [
+        ("AAA", Decimal("60"))
+    ]
+    factors = by_id["stocks/stocks:factors"]
+    assert factors["noHoldings"] is True
+    assert factors["thresholdPct"] == 5  # min(5, 25% of 30)
+    assert report["diverged"] is True
+    # the target sum is over the leaves, not the groups on top of them
+    assert report["targetSum"] == 100
+
+
+def test_class_report_flags_a_diverging_group():
+    # stocks as a whole: 60% held against 40%, beyond min(5, 25% of 40)
+    report = build_nested_report(
+        NESTED.replace("target: 60%", "target: 40%").replace(
+            "target: 40%}", "target: 60%}"
+        )
+    )
+    stocks = report["classes"][0]
+    assert stocks["id"] == "stocks"
+    assert stocks["over"] is True
 
 
 CASH_LEDGER = """

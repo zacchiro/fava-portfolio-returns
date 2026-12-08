@@ -46,6 +46,32 @@ interface PanelProps {
   children: React.ReactNode;
 }
 
+/** the button folding away, or bringing back, what `title` names */
+export function CollapseToggle({
+  title,
+  collapsed,
+  onToggle,
+  sx,
+}: {
+  title: string;
+  collapsed: boolean;
+  onToggle: () => void;
+  sx?: SxProps<Theme>;
+}) {
+  const { t } = useTranslation();
+  return (
+    <IconButton
+      size="small"
+      onClick={onToggle}
+      aria-expanded={!collapsed}
+      aria-label={collapsed ? t("Expand {{title}}", { title }) : t("Collapse {{title}}", { title })}
+      sx={sx}
+    >
+      {collapsed ? <ExpandMoreIcon /> : <ExpandLessIcon />}
+    </IconButton>
+  );
+}
+
 export function Panel({
   title,
   help,
@@ -56,20 +82,12 @@ export function Panel({
   onToggleCollapsed,
   children,
 }: PanelProps) {
-  const { t } = useTranslation();
   return (
     <Card variant="outlined" sx={{ flex: 1, padding: 2, overflow: "auto", ...sx }}>
       <Stack sx={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
         <Stack sx={{ flexDirection: "row", alignItems: "center", gap: 0.5 }}>
           {collapsible && (
-            <IconButton
-              size="small"
-              onClick={onToggleCollapsed}
-              aria-expanded={!collapsed}
-              aria-label={collapsed ? t("Expand {{title}}", { title }) : t("Collapse {{title}}", { title })}
-            >
-              {collapsed ? <ExpandMoreIcon /> : <ExpandLessIcon />}
-            </IconButton>
+            <CollapseToggle title={title} collapsed={!!collapsed} onToggle={() => onToggleCollapsed?.()} />
           )}
           <h3>{title}</h3>
         </Stack>

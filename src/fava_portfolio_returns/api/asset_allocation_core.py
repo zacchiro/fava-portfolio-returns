@@ -23,12 +23,33 @@ The configuration file format::
               divergence-threshold:   # optional; overrides the portfolio's,
                 of-target: 10%        # for this commodity only
             - commodity: ETF_BAR
-              target: 40%
+              target: rest            # what the others leave: 40%
           classes:                # ... per-asset-class target, summing to 100%
             - asset-class: stocks
               target: 70%
+              classes:            # optional; shares OF STOCKS, summing to 100%
+                - asset-class: stocks:factors
+                  target: 1/3     # = 70% * 1/3 of the portfolio
+                - asset-class: stocks   # catch-all: every other stocks:* commodity
+                  target: rest
             - asset-class: bonds
               target: 30%
+
+Every target -- and both sides of a divergence band -- is written either as a percentage
+(`25%`) or as a fraction (`1/4`); a bare number is refused, as `1` would read just as
+well as 1% or as 100%. `rest` stands for what the other targets of its group leave, and
+may be used once per group.
+
+Asset classes form a TREE. A class may split itself further in its own `classes`, whose
+targets are shares of that class (not of the portfolio) and sum to 100% among
+themselves. A child is named by its full class path, under its parent; a child named
+like its parent is a CATCH-ALL, holding the commodities of the parent that no sibling
+claims. A class has a single place in the tree: it is not targeted twice, nor does it
+sit outside a class that is split into sub-classes, whose figures would then miss it.
+Commodities are bucketed into the leaves of the tree, by most specific match, and
+only leaves are traded; `PortfolioConfig.class_targets` lists them with their absolute
+targets, while `class_tree` keeps the whole tree for reporting. A flat list of classes is
+simply a tree of depth one.
 
 A divergence band caps how far a target may drift before it is flagged, from two sides:
 `of-portfolio` in percentage points of the portfolio, `of-target` as a fraction of the
@@ -39,23 +60,31 @@ The two sides are resolved SEPARATELY and most-specific-first: the individual ta
 own `divergence-threshold`, the portfolio's, the top-level one, and finally
 DEFAULT_BAND.  A block that sets only one side keeps inheriting the other. Every band is
 worked out against its own target, so the configuration states a rule, not a number.
+Every node of the class tree has its own band, worked out against its own absolute
+target; a band set on a class does not carry over to its children.
 
 """
 
+# pylint: disable=too-many-lines
+
+import math
 import re
 from dataclasses import dataclass
 from dataclasses import field
+from dataclasses import replace
 from decimal import ROUND_HALF_EVEN
 from decimal import Decimal
+from fractions import Fraction
 from typing import Any
 from typing import Iterable
+from typing import Iterator
 from typing import NamedTuple
 from typing import Optional
 
 import yaml
 from beancount.core.data import Commodity
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"
 
 # how close to 100% a target allocation must sum (rounding tolerance)
 SUM_TOLERANCE = Decimal("0.1")
@@ -71,6 +100,16 @@ ITEM_KEYS = {"commodity": "commodity", "class": "asset-class"}
 
 # the two sides of a divergence band, as named in the configuration file
 BAND_KEYS = ("of-portfolio", "of-target")
+
+# the target standing for what the other targets of its group leave
+REST = "rest"
+
+# the two ways of writing a share: a percentage, or a fraction of integers
+_PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)%")
+_FRACTION_RE = re.compile(r"(\d+)/(\d+)")
+
+# separates the class names along a node's path, in `ClassNode.node_id`
+NODE_ID_SEP = "/"
 
 # name given to a portfolio that does not state one, in reports and messages
 UNNAMED = "<unnamed>"
@@ -165,7 +204,58 @@ DEFAULT_BAND = Band(of_portfolio=Decimal(5), of_target=Decimal(25))
 
 
 @dataclass(frozen=True)
-class PortfolioConfig:
+class ClassNode:
+    """One asset class of a portfolio's class tree.
+
+    `share` is the target as written, a share of the parent (of the portfolio, for a
+    root); `target_pct` the resulting absolute target, in percent of the portfolio.
+    A node without children is a leaf: leaves are what commodities are bucketed into
+    and what gets traded, while inner nodes only aggregate them for reporting.
+
+    """
+
+    asset_class: str
+    # unique within the tree, unlike `asset_class`: a catch-all is named like its parent
+    node_id: str
+    share: Fraction
+    target_pct: Decimal
+    # the node's own band, all-unset when it states none; never inherited by children
+    band: Band = Band()
+    # named like its parent, so holding what no sibling claims
+    catch_all: bool = False
+    children: tuple["ClassNode", ...] = ()
+
+    @property
+    def is_leaf(self) -> bool:
+        return not self.children
+
+    def leaves(self) -> Iterator["ClassNode"]:
+        """The leaves under this node (the node itself, for a leaf), in order."""
+        if self.is_leaf:
+            yield self
+            return
+        for child in self.children:
+            yield from child.leaves()
+
+    def value(self, class_values: "AmountMap") -> Decimal:
+        """Sum `class_values` (leaf asset class -> amount) over this node's leaves."""
+        return sum(
+            (class_values.get(leaf.asset_class, Decimal(0)) for leaf in self.leaves()),
+            Decimal(0),
+        )
+
+
+def iter_nodes(
+    nodes: Iterable[ClassNode], depth: int = 0
+) -> Iterator[tuple[ClassNode, int]]:
+    """Walk a class tree in pre-order, yielding ``(node, depth)``; roots are depth 0."""
+    for node in nodes:
+        yield node, depth
+        yield from iter_nodes(node.children, depth + 1)
+
+
+@dataclass(frozen=True)
+class PortfolioConfig:  # pylint: disable=too-many-instance-attributes
     """One portfolio's target asset allocation, parsed and validated.
 
     A portfolio may define per-commodity targets, per-asset-class targets, or both; each
@@ -179,7 +269,8 @@ class PortfolioConfig:
     accounts: list[str]
     # commodity -> target allocation in percent (insertion-ordered)
     commodity_targets: AmountMap = field(default_factory=dict)
-    # asset class -> target allocation in percent (insertion-ordered)
+    # LEAF asset class -> absolute target allocation in percent (in tree order): the
+    # disjoint buckets commodities fall into, whatever the depth of the class tree
     class_targets: AmountMap = field(default_factory=dict)
     # the portfolio's own band, laid over the file-level one; sides it leaves unset are
     # inherited, so an all-unset band changes nothing
@@ -187,8 +278,32 @@ class PortfolioConfig:
     # own bands of individual commodity targets, laid over the portfolio's the same way;
     # commodities absent from it inherit it whole
     commodity_bands: dict[str, Band] = field(default_factory=dict)
-    # likewise for individual asset-class targets
+    # likewise for individual LEAF asset-class targets; inner nodes keep theirs in the
+    # tree
     class_bands: dict[str, Band] = field(default_factory=dict)
+    # the whole class tree, as configured; empty when built without one (see
+    # `class_nodes`)
+    class_tree: tuple[ClassNode, ...] = ()
+
+    def class_nodes(self) -> tuple[ClassNode, ...]:
+        """The roots of the class tree.
+
+        A config built by hand, with `class_targets` but no `class_tree`, reads as the
+        flat tree those targets make: one root leaf per class.
+
+        """
+        if self.class_tree or not self.class_targets:
+            return self.class_tree
+        return tuple(
+            ClassNode(
+                asset_class=asset_class,
+                node_id=asset_class,
+                share=Fraction(target_pct) / 100,
+                target_pct=target_pct,
+                band=self.class_bands.get(asset_class, Band()),
+            )
+            for asset_class, target_pct in self.class_targets.items()
+        )
 
     def targets(self, kind: str) -> AmountMap:
         """The target percentages of report `kind` ('commodity' or 'class')."""
@@ -210,19 +325,61 @@ class LoadedConfig:
     default_band: Band
 
 
-def parse_pct(value: Any) -> Decimal:
-    """Parse a target percentage, accepting both '25%' and bare numbers.
+def parse_share(value: Any) -> Fraction:
+    """Parse a share, written as a percentage ('25%') or a fraction ('1/4'), exactly.
 
-    Raise ValueError on a non-finite value: YAML's '.nan' and '.inf' parse as numbers,
-    and a NaN would raise InvalidOperation on the first range check.
+    Nothing else is accepted: not a bare number, which YAML hands over as an int or a
+    float and which would read just as well as 1% or as 100%; not '1/3%', nor a fraction
+    of non-integers. Surrounding whitespace is allowed. Range checks are left to the
+    caller, which knows what the share is of.
+
+    Raise ValueError, with a message telling how to write the value instead.
 
     """
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if math.isfinite(value):  # a number all right, but missing its unit
+            if 0 < value < 1:
+                # most likely a share of the whole written as a decimal: 0.25 for 25%
+                pct = f"{(Decimal(repr(value)) * 100).normalize():f}"
+                raise ValueError(
+                    f"it has no unit; write '{pct}%' if it is a share of the whole, "
+                    f"or '{value}%' if it is a percentage"
+                )
+            raise ValueError(
+                f"it has no unit; write '{value}%' or a fraction such as '1/4'"
+            )
     if isinstance(value, str):
-        value = value.strip().rstrip("%").strip()
-    pct = Decimal(str(value))
-    if not pct.is_finite():
-        raise ValueError(f"non-finite percentage: {value}")
-    return pct
+        text = value.strip()
+        if match := _PERCENT_RE.fullmatch(text):
+            return Fraction(match.group(1)) / 100
+        if match := _FRACTION_RE.fullmatch(text):
+            numerator, denominator = int(match.group(1)), int(match.group(2))
+            if denominator == 0:
+                raise ValueError("its denominator is zero")
+            return Fraction(numerator, denominator)
+    raise ValueError("write a percentage such as '25%' or a fraction such as '1/4'")
+
+
+def to_pct(share: Fraction) -> Decimal:
+    """Turn an exact share into a percentage, as the Decimal used downstream."""
+    return Decimal(share.numerator * 100) / Decimal(share.denominator)
+
+
+def fmt_share(share: Fraction) -> str:
+    """Format a share as a percentage for a message: exact when it can be, else ~2dp."""
+    pct = share * 100
+    denominator = pct.denominator
+    for factor in (2, 5):
+        while denominator % factor == 0:
+            denominator //= factor
+    if denominator == 1:  # a terminating decimal: spell it out in full
+        return f"{to_pct(share).normalize():f}%"
+    return f"~{to_pct(share):.2f}%"
+
+
+def parse_pct(value: Any) -> Decimal:
+    """Parse a share, as `parse_share` does, into a percentage: '1/4' -> 25."""
+    return to_pct(parse_share(value))
 
 
 def quantize(amount: Decimal) -> Decimal:
@@ -277,7 +434,7 @@ def parse_band(value: Any) -> Band:
             cap = parse_pct(value[key])
         except (ArithmeticError, ValueError) as ex:
             raise AssetAllocationError(
-                f"invalid divergence-threshold {key} '{value[key]}'."
+                f"invalid divergence-threshold {key} '{value[key]}': {ex}."
             ) from ex
         if not Decimal(0) <= cap <= Decimal(100):
             raise AssetAllocationError(
@@ -348,6 +505,20 @@ def resolve_item_thresholds(
     }
 
 
+def resolve_node_thresholds(portfolio: PortfolioConfig, fallback: Band) -> AmountMap:
+    """Map each node of the class tree, by `node_id`, to its divergence threshold.
+
+    The tree counterpart of `resolve_item_thresholds`, covering the inner nodes too:
+    each node's own band laid over `fallback` and worked out against the node's own
+    absolute target. A leaf gets the same threshold from either.
+
+    """
+    return {
+        node.node_id: node.band.merge(fallback).width(node.target_pct)
+        for node, _depth in iter_nodes(portfolio.class_nodes())
+    }
+
+
 def _alloc_entries(portfolio: dict, kind: str) -> Any:
     """Return a raw portfolio's target list for `kind`, as written in the file.
 
@@ -361,34 +532,62 @@ def _alloc_entries(portfolio: dict, kind: str) -> Any:
     return allocation.get(ALLOC_BLOCKS[kind]) or []
 
 
-def _validate_targets(
-    name: str, entries: Any, kind: str, require_sum: bool
-) -> tuple[AmountMap, dict[str, Band], list[str]]:
-    """Validate one target block, returning ``(targets, bands, errors)``.
+class _GroupEntry(NamedTuple):
+    """One validated entry of a target group: the item, its share and its own band."""
+
+    item: str
+    share: Fraction
+    band: Band
+    # the raw entry, for the caller to read what is specific to its kind (sub-classes)
+    raw: dict
+
+
+def _validate_group(
+    name: str, entries: Any, kind: str, require_sum: bool, parent: Optional[str] = None
+) -> tuple[list[_GroupEntry], list[_GroupEntry], list[str]]:
+    """Validate one group of sibling targets, returning ``(entries, invalid, errors)``.
+
+    A group is a whole `commodities` block, or the classes at one level of the class
+    tree: the top level, or the sub-classes of `parent`. Their shares are of the whole
+    the group splits (the portfolio, or `parent`), so they must sum to 100%; `rest`
+    stands for what the others leave. The returned shares are exact, `rest` resolved.
 
     `kind` selects the per-entry key naming the item ('commodity' or 'asset-class') and
     the word used in messages. Every problem is collected rather than raised, so one
     pass over a file reports all of them.
 
-    `require_sum` turns a block that does not sum to 100% into one more error, for
+    `require_sum` turns a group that does not sum to 100% into one more error, for
     callers that must refuse to act on it; see `target_sum`.
+
+    `invalid` holds the entries that name their item but whose target is unusable
+    (missing, malformed, or a second 'rest'), with a zero share: they are left out
+    of `entries`, but a caller can still look into them, e.g. to check sub-classes.
 
     """
     item_key = ITEM_KEYS[kind]
     label = kind
-    targets: AmountMap = {}
-    bands: dict[str, Band] = {}
+    allowed = {item_key, "target", "divergence-threshold"}
+    if kind == "class":
+        allowed.add(ALLOC_BLOCKS["class"])
+    group = f" under '{parent}'" if parent is not None else ""
+    parsed: list[_GroupEntry] = []
+    invalid: list[_GroupEntry] = []
+    seen: set[str] = set()
     errors: list[str] = []
-    # summed over every entry parsed rather than over `targets`, so that a duplicated
-    # item is counted as many times as it is written
-    total = Decimal(0)
+    # summed over every entry parsed rather than over unique items, so that a
+    # duplicated item is counted as many times as it is written
+    total = Fraction(0)
+    rest_index: Optional[int] = None  # where in `parsed` the 'rest' entry is
+    unparsed = False  # whether some target could not be parsed, so 'rest' cannot be
 
     for i, entry in enumerate(entries, start=1):
         if not isinstance(entry, dict):
             errors.append(f"portfolio '{name}': {label} #{i} is not a mapping.")
+            unparsed = True
             continue
         if item_key not in entry:
             errors.append(f"portfolio '{name}': {label} #{i} is missing '{item_key}'.")
+            unparsed = True
             continue
         item = entry[item_key]
         if not isinstance(item, str):
@@ -396,20 +595,20 @@ def _validate_targets(
                 f"portfolio '{name}': {label} #{i} has a non-string "
                 f"'{item_key}': '{item}'. Quote it."
             )
+            unparsed = True
             continue
 
-        if item in targets:
+        if item in seen:
             errors.append(f"portfolio '{name}': duplicate {label} '{item}'.")
+        seen.add(item)
 
         try:
             band = own_band(entry)
         except AssetAllocationError as exc:
             errors.append(f"portfolio '{name}': {label} '{item}': {exc.errors[0]}")
             band = Band()
-        if band != Band():
-            bands[item] = band
 
-        unknown = sorted(set(entry) - {item_key, "target", "divergence-threshold"})
+        unknown = sorted(set(entry) - allowed)
         if unknown:
             errors.append(
                 f"portfolio '{name}': {label} '{item}' has unknown key(s): "
@@ -419,30 +618,208 @@ def _validate_targets(
 
         if "target" not in entry:
             errors.append(f"portfolio '{name}': {label} '{item}' is missing 'target'.")
+            invalid.append(_GroupEntry(item, Fraction(0), band, entry))
+            unparsed = True
+            continue
+        target = entry["target"]
+        if isinstance(target, str) and target.strip() == REST:
+            if rest_index is not None:
+                errors.append(
+                    f"portfolio '{name}': {label} '{item}': 'rest' is already the "
+                    f"target of {label} '{parsed[rest_index].item}'{group}; "
+                    "use it once per group."
+                )
+                invalid.append(_GroupEntry(item, Fraction(0), band, entry))
+                unparsed = True
+                continue
+            rest_index = len(parsed)
+            parsed.append(_GroupEntry(item, Fraction(0), band, entry))
             continue
         try:
-            target = parse_pct(entry["target"])
-        except (ArithmeticError, ValueError):
+            share = parse_share(target)
+        except ValueError as exc:
+            problem = str(exc)
+            if isinstance(target, str) and target.strip().lower() == REST:
+                problem = f"write it '{REST}', in lower case"
             errors.append(
                 f"portfolio '{name}': {label} '{item}' has an invalid target "
-                f"'{entry['target']}'."
+                f"'{target}': {problem}."
             )
+            invalid.append(_GroupEntry(item, Fraction(0), band, entry))
+            unparsed = True
             continue
-        if not Decimal(0) <= target <= Decimal(100):
+        if not 0 <= share <= 1:
             errors.append(
-                f"portfolio '{name}': {label} '{item}' target {target}% "
-                "is out of range [0, 100]."
+                f"portfolio '{name}': {label} '{item}' target '{target.strip()}' "
+                "is out of range [0%, 100%]."
             )
-        targets[item] = target
-        total += target
+        parsed.append(_GroupEntry(item, share, band, entry))
+        total += share
 
-    if require_sum and abs(total - Decimal(100)) > SUM_TOLERANCE:
+    if rest_index is not None and not unparsed:
+        rest = 1 - total
+        if rest < 0:
+            errors.append(
+                f"portfolio '{name}': {label} '{parsed[rest_index].item}' has target "
+                f"'rest', but the other {label} targets{group} already sum to "
+                f"{fmt_share(total)}."
+            )
+        else:
+            parsed[rest_index] = parsed[rest_index]._replace(share=rest)
+            total = Fraction(1)
+
+    # 'rest' always makes the group whole, unless it could not be worked out: then the
+    # reason is already reported, and a sum computed without it would only add noise
+    if require_sum and rest_index is None and abs(total * 100 - 100) > SUM_TOLERANCE:
         errors.append(
-            f"portfolio '{name}': {label} target allocation sums to {total}%, "
-            "expected 100%."
+            f"portfolio '{name}': {label} target allocation{group} sums to "
+            f"{fmt_share(total)}, expected 100%."
         )
 
+    return parsed, invalid, errors
+
+
+def _validate_commodities(
+    name: str, entries: Any, require_sum: bool
+) -> tuple[AmountMap, dict[str, Band], list[str]]:
+    """Validate a `commodities` block, returning ``(targets, bands, errors)``."""
+    parsed, _, errors = _validate_group(name, entries, "commodity", require_sum)
+    targets = {entry.item: to_pct(entry.share) for entry in parsed}
+    bands = {entry.item: entry.band for entry in parsed if entry.band != Band()}
     return targets, bands, errors
+
+
+def _validate_class_tree(
+    name: str,
+    entries: Any,
+    require_sum: bool,
+    errors: list[str],
+    parent: Optional[ClassNode] = None,
+    parent_share: Fraction = Fraction(1),
+) -> tuple[ClassNode, ...]:
+    """Validate a `classes` block, recursively, into the nodes of one tree level.
+
+    `parent` is the node whose sub-classes `entries` are (None at the top level) and
+    `parent_share` its exact share of the portfolio, which the children's shares
+    multiply. Problems are appended to `errors`. How classes sit in the tree as a whole
+    is checked once the tree is built, by `_check_class_placement`.
+
+    An entry whose own target is unusable gives no node, but its sub-classes are still
+    validated, so that one pass reports their problems too.
+
+    """
+    parent_class = parent.asset_class if parent is not None else None
+    parsed, invalid, group_errors = _validate_group(
+        name, entries, "class", require_sum, parent_class
+    )
+    errors.extend(group_errors)
+    sub_key = ALLOC_BLOCKS["class"]
+    valid_ids = {id(entry) for entry in parsed}
+
+    nodes = []
+    for entry in parsed + invalid:
+        item = entry.item
+        node_id = item if parent is None else parent.node_id + NODE_ID_SEP + item
+        catch_all = item == parent_class
+        if parent_class is not None and not (
+            catch_all or item.startswith(parent_class + ":")
+        ):
+            errors.append(
+                f"portfolio '{name}': class '{item}' is not under its parent "
+                f"'{parent_class}'; name it '{parent_class}:...', or '{parent_class}' "
+                "for a catch-all."
+            )
+        share = parent_share * entry.share
+        node = ClassNode(
+            asset_class=item,
+            node_id=node_id,
+            share=entry.share,
+            target_pct=to_pct(share),
+            band=entry.band,
+            catch_all=catch_all,
+        )
+
+        children: tuple[ClassNode, ...] = ()
+        if sub_key in entry.raw:
+            sub_entries = entry.raw[sub_key]
+            if catch_all:
+                errors.append(
+                    f"portfolio '{name}': class '{item}' is the catch-all of its "
+                    f"parent, so it cannot have '{sub_key}' of its own."
+                )
+            elif not sub_entries:
+                errors.append(
+                    f"portfolio '{name}': class '{item}' has empty '{sub_key}'."
+                )
+            elif not isinstance(sub_entries, list):
+                errors.append(
+                    f"portfolio '{name}': class '{item}': '{sub_key}' is not a list."
+                )
+            else:
+                children = _validate_class_tree(
+                    name, sub_entries, require_sum, errors, node, share
+                )
+
+        if id(entry) in valid_ids:
+            nodes.append(replace(node, children=children) if children else node)
+    return tuple(nodes)
+
+
+def _check_class_placement(
+    name: str, roots: tuple[ClassNode, ...], errors: list[str]
+) -> None:
+    """Check that every class has one place in the class tree, appending to `errors`.
+
+    A class must not be targeted twice: by a leaf and an inner node alike, it would be
+    two buckets, or two splits, of the same commodities. The only class written twice
+    is a split class and its catch-all child. Duplicates among siblings are reported by
+    the group already.
+
+    Nor may a class lie outside a class that is split into sub-classes, e.g. a
+    top-level 'stocks:a' next to a 'stocks' with sub-classes: its commodities would not
+    count towards 'stocks', whose figures would then be wrong.
+
+    """
+    nodes = [node for node, _ in iter_nodes(roots)]
+    parent_of: dict[int, Optional[ClassNode]] = {id(node): None for node in roots}
+    for node in nodes:
+        for child in node.children:
+            parent_of[id(child)] = node
+
+    first: dict[str, ClassNode] = {}
+    twice: set[str] = set()
+    for node in nodes:
+        item = node.asset_class
+        other = first.setdefault(item, node)
+        if other is node or item in twice:
+            continue
+        parent = parent_of[id(node)]
+        if parent is parent_of[id(other)] or (node.catch_all and parent is other):
+            continue
+        twice.add(item)
+        errors.append(
+            f"portfolio '{name}': class '{item}' is targeted twice in the class tree."
+        )
+
+    outside: set[int] = set()
+    for group in nodes:
+        if not group.children or group.asset_class in twice:  # reported already
+            continue
+        inside = {id(node) for node, _ in iter_nodes(group.children)}
+        prefix = group.asset_class + ":"
+        for node in nodes:
+            if (
+                node.asset_class.startswith(prefix)
+                and id(node) not in inside
+                and id(node) not in outside
+                and node.asset_class not in twice  # reported already
+            ):
+                outside.add(id(node))
+                errors.append(
+                    f"portfolio '{name}': class '{node.asset_class}' is outside class "
+                    f"'{group.asset_class}', which is split into sub-classes; move it "
+                    f"under '{group.asset_class}'."
+                )
 
 
 def _validate_accounts(name: str, accounts: Any, errors: list[str]) -> list[str]:
@@ -551,16 +928,21 @@ def _validate_portfolio(
     commodity_bands: dict[str, Band] = {}
     class_targets: AmountMap = {}
     class_bands: dict[str, Band] = {}
+    class_tree: tuple[ClassNode, ...] = ()
     if commodities:
-        commodity_targets, commodity_bands, block_errors = _validate_targets(
-            name, commodities, "commodity", require_sum
+        commodity_targets, commodity_bands, block_errors = _validate_commodities(
+            name, commodities, require_sum
         )
         errors.extend(block_errors)
     if classes:
-        class_targets, class_bands, block_errors = _validate_targets(
-            name, classes, "class", require_sum
-        )
-        errors.extend(block_errors)
+        class_tree = _validate_class_tree(name, classes, require_sum, errors)
+        _check_class_placement(name, class_tree, errors)
+        # the leaves are the buckets: the flat view every consumer trades on
+        for node, _depth in iter_nodes(class_tree):
+            if node.is_leaf:
+                class_targets[node.asset_class] = node.target_pct
+                if node.band != Band():
+                    class_bands[node.asset_class] = node.band
     if errors:
         return None, errors
 
@@ -573,6 +955,7 @@ def _validate_portfolio(
             divergence_band=band,
             commodity_bands=commodity_bands,
             class_bands=class_bands,
+            class_tree=class_tree,
         ),
         [],
     )

@@ -1,5 +1,5 @@
-import { Alert, FormControlLabel, FormGroup, Stack, Switch, Theme, useTheme } from "@mui/material";
-import { DataGrid, GridColDef } from "@mui/x-data-grid";
+import { Alert, Box, FormControlLabel, FormGroup, Stack, Switch, Theme, useTheme } from "@mui/material";
+import { DataGrid, GridColDef, GridSortModel } from "@mui/x-data-grid";
 import { createRoute } from "@tanstack/react-router";
 import { Fragment, ReactNode, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -8,10 +8,11 @@ import {
   AssetAllocationClassReport,
   AssetAllocationClassRow,
   AssetAllocationCommodityReport,
+  AssetAllocationMember,
   AssetAllocationPortfolio,
   useAssetAllocation,
 } from "../api/asset_allocation";
-import { Dashboard, DashboardRow, Panel } from "../components/Dashboard";
+import { CollapseToggle, Dashboard, DashboardRow, Panel } from "../components/Dashboard";
 import { EChart, EChartsSpec } from "../components/EChart";
 import { useCurrencyFormatter, usePercentFormatter } from "../components/format";
 import { useToolbarContext } from "../components/Header/ToolbarProvider";
@@ -46,6 +47,11 @@ const EXAMPLE_YAML = `portfolios:
       classes:                # ... asset class, should sum to 100%
         - asset-class: stocks
           target: 70%
+          classes:            # optional: shares of stocks, should sum to 100%
+            - asset-class: stocks:factors
+              target: 1/3     # a fraction works as well as a percentage
+            - asset-class: stocks   # catch-all: every other stocks:* commodity
+              target: rest          # what the others leave
         - asset-class: bonds
           target: 30%`;
 
@@ -65,6 +71,204 @@ function gridBaseSx(theme: Theme) {
 }
 
 const commodityLabel = (commodity: string, name: string) => (name !== commodity ? `${commodity} (${name})` : commodity);
+
+/** a label too long for its column is cut, and shown whole on hover */
+const oneLine = { whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", minWidth: 0 } as const;
+
+/** horizontal space per level of the class tree */
+// The grid does not size columns to their content: these fit amounts up to
+// the millions, with the "Sell"/"Buy" prefix for rebalance.
+const VALUE_WIDTH = 130;
+// the label column takes the width left, but no less: past that the grid scrolls
+const LABEL_WIDTH = 240;
+const REBALANCE_WIDTH = 180;
+const INDENT_PX = 20;
+/** distance from the top of a class row to the middle of its label line */
+const LABEL_MIDDLE_PX = 14;
+/** side of the button that expands or collapses a group */
+const TOGGLE_PX = 18;
+
+/**
+ * What the tree lines draw in one level of a row, as in a file system tree:
+ * an ancestor's line passing by (`pipe`) or not (`blank`), and the row's own
+ * connector to its parent, for a middle child (`tee`) or the last one (`elbow`).
+ */
+type Guide = "pipe" | "blank" | "tee" | "elbow";
+
+/**
+ * A row of the class table: a class, or a commodity held in a leaf class, under
+ * it. A commodity row borrows the class row's fields: its trade as `devValue`,
+ * and zero for the percentages it has no figure for.
+ */
+interface TableRow extends AssetAllocationClassRow {
+  /** set on the row of a commodity */
+  member?: AssetAllocationMember;
+}
+
+/** a row as displayed: with the tree lines leading to it */
+interface TreeRow extends TableRow {
+  /** one guide per level above the row's own: `depth` of them */
+  guides: Guide[];
+  /** whether rows hang under it, which it can collapse */
+  hasChildren: boolean;
+}
+
+/** the class rows of a report, each leaf followed by the rows of its commodities */
+function tableRows(classes: AssetAllocationClassRow[]): TableRow[] {
+  return classes.flatMap((row) => [
+    row,
+    ...row.members.map((member) => ({
+      id: `${row.id}::${member.commodity}`,
+      parent: row.id,
+      depth: row.depth + 1,
+      isGroup: false,
+      catchAll: false,
+      assetClass: commodityLabel(member.commodity, member.name),
+      targetPct: 0,
+      // the class's share of the portfolio, split as its value
+      currentPct: row.value > 0 ? (row.currentPct * member.value) / row.value : 0,
+      value: member.value,
+      devPct: 0,
+      devValue: member.tradeValue,
+      over: false,
+      members: [],
+      noHoldings: false,
+      shortfall: 0,
+      thresholdPct: 0,
+      member,
+    })),
+  ]);
+}
+
+/**
+ * Orders the class tree for display: every row is followed by its children, and
+ * `compare` sorts siblings only, so a sort never breaks the tree apart. Without
+ * `compare`, siblings keep the order of the configuration. The children of the
+ * groups in `collapsed` are left out.
+ */
+function treeOrder(
+  rows: TableRow[],
+  compare?: (a: TableRow, b: TableRow) => number,
+  collapsed: ReadonlySet<string> = new Set(),
+): TreeRow[] {
+  const children = new Map<string | null, TableRow[]>();
+  for (const row of rows) {
+    const siblings = children.get(row.parent) ?? [];
+    siblings.push(row);
+    children.set(row.parent, siblings);
+  }
+  const ordered: TreeRow[] = [];
+  // `above`: the guides of the levels above the siblings' connectors
+  const visit = (parent: string | null, above: Guide[]) => {
+    const siblings = [...(children.get(parent) ?? [])];
+    if (compare) {
+      siblings.sort(compare);
+    }
+    siblings.forEach((row, i) => {
+      const last = i === siblings.length - 1;
+      // top-level classes are not connected to one another: there is no root
+      const connector: Guide[] = parent === null ? [] : [last ? "elbow" : "tee"];
+      ordered.push({ ...row, guides: [...above, ...connector], hasChildren: children.has(row.id) });
+      if (!collapsed.has(row.id)) {
+        visit(row.id, parent === null ? [] : [...above, last ? "blank" : "pipe"]);
+      }
+    });
+  };
+  visit(null, []);
+  return ordered;
+}
+
+/**
+ * The tree lines of a class row, one column per level, ending with the row's
+ * own column: the button expanding or collapsing the rows under it, or the end
+ * of a childless row's connector. The lines span the whole height of the row, so they join those of
+ * the rows above and below.
+ */
+function TreeLines({
+  row,
+  title,
+  expanded,
+  onToggle,
+}: {
+  row: TreeRow;
+  /** how the row is labelled, for the toggle's accessible name */
+  title: string;
+  expanded: boolean;
+  onToggle: () => void;
+}) {
+  const theme = useTheme();
+  const line = `1px dotted ${theme.palette.text.disabled}`;
+  const middle = INDENT_PX / 2;
+  const vertical = (top: number | string, bottom: number | string) => (
+    <Box sx={{ position: "absolute", left: middle, top, bottom, borderLeft: line }} />
+  );
+  const horizontal = (left: number, right: number) => (
+    <Box sx={{ position: "absolute", top: LABEL_MIDDLE_PX, left, right, borderTop: line }} />
+  );
+  const column = (key: string | number, content: ReactNode) => (
+    <Box key={key} sx={{ position: "relative", flex: "none", width: INDENT_PX, alignSelf: "stretch" }}>
+      {content}
+    </Box>
+  );
+  const toggleEdge = middle - TOGGLE_PX / 2;
+
+  return (
+    <>
+      {row.guides.map((guide, level) =>
+        column(
+          level,
+          <>
+            {guide === "pipe" && vertical(0, 0)}
+            {guide === "tee" && vertical(0, 0)}
+            {guide === "elbow" && vertical(0, `calc(100% - ${LABEL_MIDDLE_PX}px)`)}
+            {(guide === "tee" || guide === "elbow") && horizontal(middle, 0)}
+          </>,
+        ),
+      )}
+      {column(
+        "own",
+        row.hasChildren ? (
+          <>
+            {row.depth > 0 && horizontal(0, INDENT_PX - toggleEdge)}
+            {expanded && vertical(LABEL_MIDDLE_PX + TOGGLE_PX / 2, 0)}
+            <CollapseToggle
+              title={title}
+              collapsed={!expanded}
+              onToggle={onToggle}
+              sx={{
+                position: "absolute",
+                left: toggleEdge,
+                top: LABEL_MIDDLE_PX - TOGGLE_PX / 2,
+                width: TOGGLE_PX,
+                height: TOGGLE_PX,
+                p: 0,
+                "& svg": { fontSize: TOGGLE_PX },
+              }}
+            />
+          </>
+        ) : (
+          row.depth > 0 && horizontal(0, 2)
+        ),
+      )}
+    </>
+  );
+}
+
+/** compares class rows by one column of a DataGrid sort model */
+function classRowComparator(sortModel: GridSortModel) {
+  const [item] = sortModel;
+  if (!item?.sort) {
+    return undefined;
+  }
+  const sign = item.sort === "asc" ? 1 : -1;
+  const field = item.field as keyof AssetAllocationClassRow;
+  return (a: TableRow, b: TableRow) => {
+    const x = a[field];
+    const y = b[field];
+    const order = typeof x === "number" && typeof y === "number" ? x - y : String(x).localeCompare(String(y));
+    return sign * order;
+  };
+}
 
 /** returns a formatter turning a signed deviation value into a Buy/Sell suggestion */
 function useRebalanceFormatter(currency: string) {
@@ -430,7 +634,15 @@ function CommodityTable({
       field: "commodity",
       headerName: t("Commodity"),
       flex: 1,
-      renderCell: ({ row }) => commodityLabel(row.commodity, row.name),
+      minWidth: LABEL_WIDTH,
+      renderCell: ({ row }) => {
+        const label = commodityLabel(row.commodity, row.name);
+        return (
+          <span title={label} style={oneLine}>
+            {label}
+          </span>
+        );
+      },
     },
     {
       field: "targetPct",
@@ -453,7 +665,7 @@ function CommodityTable({
       headerName: t("Value"),
       headerAlign: "center",
       align: "right",
-      minWidth: 120,
+      minWidth: VALUE_WIDTH,
       valueFormatter: (value: number) => currencyFormatter(value),
     },
     {
@@ -482,7 +694,7 @@ function CommodityTable({
       headerName: t("Rebalance"),
       headerAlign: "center",
       align: "right",
-      minWidth: 140,
+      minWidth: REBALANCE_WIDTH,
       valueFormatter: (value: number) => rebalance(value),
     },
   ];
@@ -495,6 +707,7 @@ function CommodityTable({
       density="compact"
       hideFooter
       disableColumnMenu
+      rowSelection={false}
       initialState={{
         sorting: {
           sortModel: [{ field: "value", sort: "desc" }],
@@ -503,6 +716,13 @@ function CommodityTable({
       sx={gridBaseSx(theme)}
     />
   );
+}
+
+/** returns how a class row is labelled: a catch-all is told apart from its parent */
+function useClassLabel() {
+  const { t } = useTranslation();
+  return (row: AssetAllocationClassRow) =>
+    row.catchAll ? t("{{assetClass}} (other)", { assetClass: row.assetClass }) : row.assetClass;
 }
 
 function ClassSection({
@@ -514,7 +734,10 @@ function ClassSection({
 }) {
   const { t } = useTranslation();
   const currencyFormatter = useCurrencyFormatter(portfolio.currency);
-  const height = `${Math.max(140, report.classes.length * 34 + 80)}px`;
+  // the chart shows the leaves, which partition the portfolio; the groups are in the table
+  const leaves = report.classes.filter((c) => !c.isGroup);
+  const height = `${Math.max(140, leaves.length * 34 + 80)}px`;
+  const label = useClassLabel();
 
   return (
     <Stack sx={{ gap: 1 }}>
@@ -529,11 +752,11 @@ function ClassSection({
         </Alert>
       ))}
       <AllocationChart
-        labels={report.classes.map((c) => c.assetClass)}
-        target={report.classes.map((c) => c.targetPct)}
-        current={report.classes.map((c) => c.currentPct)}
-        over={report.classes.map((c) => c.over)}
-        thresholds={report.classes.map((c) => c.thresholdPct)}
+        labels={leaves.map(label)}
+        target={leaves.map((c) => c.targetPct)}
+        current={leaves.map((c) => c.currentPct)}
+        over={leaves.map((c) => c.over)}
+        thresholds={leaves.map((c) => c.thresholdPct)}
         height={height}
       />
       <ClassTable portfolio={portfolio} report={report} />
@@ -553,12 +776,31 @@ function ClassTable({
   const currencyFormatter = useCurrencyFormatter(portfolio.currency);
   const percentFormatter = usePercentFormatter({ fixed: true });
   const rebalance = useRebalanceFormatter(portfolio.currency);
+  const label = useClassLabel();
 
-  // Each row is one asset class; its per-commodity rebalance breakdown is
-  // rendered as aligned sub-lines inside the same row. This keeps the table
-  // sortable (like the commodity table) while ensuring a column sort always
-  // orders by the class-level value, never by an individual commodity.
+  // The classes form a tree, with the commodities of each leaf class under it,
+  // which the grid's own sorting would break apart: the grid only reports the
+  // sort model, and the rows are sorted here, among siblings (see treeOrder).
+  // A sort thus orders classes by their own figures, and the commodities of a
+  // class among themselves.
+  const [sortModel, setSortModel] = useState<GridSortModel>([{ field: "value", sort: "desc" }]);
+  // the rows whose children are hidden
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set());
+  const rows = treeOrder(tableRows(report.classes), classRowComparator(sortModel), collapsed);
+  const toggle = (id: string) =>
+    setCollapsed((ids) => {
+      const next = new Set(ids);
+      if (!next.delete(id)) {
+        next.add(id);
+      }
+      return next;
+    });
   const subLine = { opacity: 0.7 };
+  // the figures a commodity row has: the others are left blank
+  const classOnly =
+    (format: (value: number) => string) =>
+    (value: number, row: TreeRow): string =>
+      row.member ? "" : format(value);
 
   const notes = (row: AssetAllocationClassRow) => {
     const lines: string[] = [];
@@ -575,25 +817,29 @@ function ClassTable({
     return lines;
   };
 
-  const columns: GridColDef<AssetAllocationClassRow>[] = [
+  const columns: GridColDef<TreeRow>[] = [
     {
       field: "assetClass",
       headerName: t("Asset class / Commodity"),
       flex: 1,
+      minWidth: LABEL_WIDTH,
       renderCell: ({ row }) => (
-        <Stack sx={{ gap: 0.25, py: 0.5 }}>
-          <span style={{ fontWeight: "bold" }}>{row.assetClass}</span>
-          {row.members.map((member) => (
-            <span key={member.commodity} style={{ paddingLeft: 16, ...subLine }}>
-              {commodityLabel(member.commodity, member.name)}
+        <Box sx={{ display: "flex", alignSelf: "stretch", width: "100%" }}>
+          <TreeLines row={row} title={label(row)} expanded={!collapsed.has(row.id)} onToggle={() => toggle(row.id)} />
+          <Stack sx={{ gap: 0.25, py: 0.5, pl: 0.5, minWidth: 0 }}>
+            <span
+              title={label(row)}
+              style={{ lineHeight: "20px", ...oneLine, ...(row.member ? subLine : { fontWeight: "bold" }) }}
+            >
+              {label(row)}
             </span>
-          ))}
-          {notes(row).map((note) => (
-            <span key={note} style={{ paddingLeft: 16, fontStyle: "italic", ...subLine }}>
-              {note}
-            </span>
-          ))}
-        </Stack>
+            {notes(row).map((note) => (
+              <span key={note} style={{ paddingLeft: INDENT_PX, fontStyle: "italic", ...subLine }}>
+                {note}
+              </span>
+            ))}
+          </Stack>
+        </Box>
       ),
     },
     {
@@ -602,7 +848,7 @@ function ClassTable({
       headerAlign: "center",
       align: "right",
       minWidth: 90,
-      valueFormatter: (value: number) => percentFormatter(value / 100),
+      valueFormatter: classOnly((value) => percentFormatter(value / 100)),
     },
     {
       field: "currentPct",
@@ -617,17 +863,8 @@ function ClassTable({
       headerName: t("Value"),
       headerAlign: "center",
       align: "right",
-      minWidth: 120,
-      renderCell: ({ row }) => (
-        <Stack sx={{ gap: 0.25, py: 0.5, width: "100%", alignItems: "flex-end" }}>
-          <span>{currencyFormatter(row.value)}</span>
-          {row.members.map((member) => (
-            <span key={member.commodity} style={subLine}>
-              {currencyFormatter(member.value)}
-            </span>
-          ))}
-        </Stack>
-      ),
+      minWidth: VALUE_WIDTH,
+      valueFormatter: (value: number) => currencyFormatter(value),
     },
     {
       field: "devPct",
@@ -636,7 +873,7 @@ function ClassTable({
       headerAlign: "center",
       align: "right",
       minWidth: 100,
-      valueFormatter: (value: number) => `${value >= 0 ? "+" : ""}${percentFormatter(value / 100)}`,
+      valueFormatter: classOnly((value) => `${value >= 0 ? "+" : ""}${percentFormatter(value / 100)}`),
       cellClassName: ({ row }) => (row.over ? "diverged" : ""),
     },
     {
@@ -648,43 +885,43 @@ function ClassTable({
       headerAlign: "center",
       align: "right",
       minWidth: 100,
-      valueFormatter: (value: number) => `±${percentFormatter(value / 100)}`,
+      valueFormatter: classOnly((value) => `±${percentFormatter(value / 100)}`),
     },
     {
       field: "devValue",
       headerName: t("Rebalance"),
       headerAlign: "center",
       align: "right",
-      minWidth: 140,
-      renderCell: ({ row }) => (
-        <Stack sx={{ gap: 0.25, py: 0.5, width: "100%", alignItems: "flex-end" }}>
-          <span>{rebalance(row.devValue)}</span>
-          {row.members.map((member) => (
-            <span key={member.commodity} style={subLine}>
-              {rebalance(member.tradeValue)}
-            </span>
-          ))}
-        </Stack>
-      ),
+      minWidth: REBALANCE_WIDTH,
+      // a group's gap is closed by its leaves' trades
+      valueFormatter: (value: number, row: TreeRow) => (row.isGroup ? "" : rebalance(value)),
     },
   ];
 
   return (
     <DataGrid
       columns={columns}
-      rows={report.classes}
-      getRowId={(row) => row.assetClass}
+      rows={rows}
+      getRowId={(row) => row.id}
+      getRowClassName={({ row }) => (row.isGroup ? "group" : row.member ? "member" : "")}
       density="compact"
       getRowHeight={() => "auto"}
       hideFooter
       disableColumnMenu
-      initialState={{
-        sorting: {
-          sortModel: [{ field: "value", sort: "desc" }],
-        },
-      }}
+      rowSelection={false}
+      sortingMode="server"
+      sortModel={sortModel}
+      onSortModelChange={setSortModel}
       sx={{
         ...gridBaseSx(theme),
+        // a group only sums up the rows under it
+        ".group": {
+          backgroundColor: theme.palette.action.hover,
+        },
+        // a commodity is a detail of its class
+        ".member .MuiDataGrid-cell:not([data-field='assetClass'])": {
+          opacity: 0.7,
+        },
         ".MuiDataGrid-cell": {
           display: "flex",
           alignItems: "flex-start",

@@ -118,6 +118,7 @@ interface Resources {
     no: "no";
     yearly: "yearly";
     yes: "yes";
+    "{{assetClass}} (other)": "{{assetClass}} (other)";
     "{{metricName}} (rolling 1y)": "{{metricName}} (rolling 1y)";
     "{{portfolio}} (by class)": "{{portfolio}} (by class)";
     "{{portfolio}} (by commodity)": "{{portfolio}} (by commodity)";

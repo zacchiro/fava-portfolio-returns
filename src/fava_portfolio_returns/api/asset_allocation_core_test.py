@@ -1,5 +1,7 @@
+# pylint: disable=too-many-lines
 import textwrap
 from decimal import Decimal
+from fractions import Fraction
 
 import pytest
 import yaml
@@ -10,14 +12,18 @@ from fava_portfolio_returns.api.asset_allocation_core import Band
 from fava_portfolio_returns.api.asset_allocation_core import PortfolioConfig
 from fava_portfolio_returns.api.asset_allocation_core import bucket_commodities
 from fava_portfolio_returns.api.asset_allocation_core import compile_account_patterns
+from fava_portfolio_returns.api.asset_allocation_core import fmt_share
+from fava_portfolio_returns.api.asset_allocation_core import iter_nodes
 from fava_portfolio_returns.api.asset_allocation_core import match_class
 from fava_portfolio_returns.api.asset_allocation_core import minimal_split
 from fava_portfolio_returns.api.asset_allocation_core import parse_config
 from fava_portfolio_returns.api.asset_allocation_core import parse_pct
+from fava_portfolio_returns.api.asset_allocation_core import parse_share
 from fava_portfolio_returns.api.asset_allocation_core import proportional_split
 from fava_portfolio_returns.api.asset_allocation_core import quantize
 from fava_portfolio_returns.api.asset_allocation_core import resolve_band
 from fava_portfolio_returns.api.asset_allocation_core import resolve_item_thresholds
+from fava_portfolio_returns.api.asset_allocation_core import resolve_node_thresholds
 from fava_portfolio_returns.api.asset_allocation_core import target_sum
 
 
@@ -27,8 +33,52 @@ def load(text: str, require_target_sum: bool = False):
 
 def test_parse_pct():
     assert parse_pct("25%") == Decimal("25")
-    assert parse_pct("25") == Decimal("25")
-    assert parse_pct(25) == Decimal("25")
+    assert parse_pct(" 12.5% ") == Decimal("12.5")
+    assert parse_pct("1/4") == Decimal("25")
+    assert parse_pct("0/1") == Decimal("0")
+
+
+def test_parse_share_is_exact():
+    assert parse_share("1/3") == Fraction(1, 3)
+    assert parse_share("33.33%") == Fraction(3333, 10000)
+    assert parse_share("2/4") == Fraction(1, 2)
+
+
+@pytest.mark.parametrize("value", [25, 1, 1.5])
+def test_parse_share_rejects_bare_numbers(value):
+    with pytest.raises(ValueError, match=f"no unit; write '{value}%'"):
+        parse_share(value)
+
+
+@pytest.mark.parametrize(("value", "pct"), [(0.25, "25"), (0.1, "10"), (0.125, "12.5")])
+def test_parse_share_suggests_both_readings_of_a_bare_decimal(value, pct):
+    # 0.25 is most likely 25% written as a decimal, so both readings are offered
+    with pytest.raises(ValueError) as excinfo:
+        parse_share(value)
+    assert str(excinfo.value) == (
+        f"it has no unit; write '{pct}%' if it is a share of the whole, "
+        f"or '{value}%' if it is a percentage"
+    )
+
+
+@pytest.mark.parametrize(
+    "value", ["25", "1/3%", "1.5/3", "1/-3", "-5%", "25 %", "1 / 3", "%", True, None]
+)
+def test_parse_share_rejects_malformed(value):
+    with pytest.raises(ValueError, match="write a percentage"):
+        parse_share(value)
+
+
+def test_parse_share_rejects_a_zero_denominator():
+    with pytest.raises(ValueError, match="denominator is zero"):
+        parse_share("1/0")
+
+
+def test_fmt_share():
+    assert fmt_share(Fraction(3, 2)) == "150%"
+    assert fmt_share(Fraction(0)) == "0%"
+    assert fmt_share(Fraction(1, 8)) == "12.5%"
+    assert fmt_share(Fraction(2, 3)) == "~66.67%"
 
 
 @pytest.mark.parametrize(
@@ -260,7 +310,10 @@ BAD_CONFIGS = {
                 - commodity: AAA
                   target: 100%
         """,
-        ["portfolio 'p1': invalid divergence-threshold of-portfolio 'abc'."],
+        [
+            "portfolio 'p1': invalid divergence-threshold of-portfolio 'abc': "
+            "write a percentage such as '25%' or a fraction such as '1/4'."
+        ],
     ),
     # a half-migrated portfolio: the stray block used to be dropped in silence
     "legacy_alongside_allocation": (
@@ -293,7 +346,8 @@ BAD_CONFIGS = {
         [
             "portfolio 'p1': commodity 'AAA': divergence-threshold must be a mapping of "
             "'of-portfolio' and/or 'of-target', not '5%'.",
-            "portfolio 'p1': commodity 'AAA' has an invalid target 'nope'.",
+            "portfolio 'p1': commodity 'AAA' has an invalid target 'nope': "
+            "write a percentage such as '25%' or a fraction such as '1/4'.",
             "portfolio 'p1': commodity target allocation sums to 0%, expected 100%.",
         ],
     ),
@@ -486,7 +540,7 @@ BAD_CONFIGS = {
             allocation: {classes: [{asset-class: stocks, target: 150%}]}
         """,
         [
-            "portfolio 'p1': class 'stocks' target 150% is out of range [0, 100].",
+            "portfolio 'p1': class 'stocks' target '150%' is out of range [0%, 100%].",
             "portfolio 'p1': class target allocation sums to 150%, expected 100%.",
         ],
     ),
@@ -535,7 +589,8 @@ BAD_CONFIGS = {
             allocation: {commodities: [{commodity: AAA, target: .nan}]}
         """,
         [
-            "portfolio 'p1': commodity 'AAA' has an invalid target 'nan'.",
+            "portfolio 'p1': commodity 'AAA' has an invalid target 'nan': "
+            "write a percentage such as '25%' or a fraction such as '1/4'.",
             "portfolio 'p1': commodity target allocation sums to 0%, expected 100%.",
         ],
     ),
@@ -547,7 +602,10 @@ BAD_CONFIGS = {
             divergence-threshold: {of-target: "nan%"}
             allocation: {commodities: [{commodity: AAA, target: 100%}]}
         """,
-        ["portfolio 'p1': invalid divergence-threshold of-target 'nan%'."],
+        [
+            "portfolio 'p1': invalid divergence-threshold of-target 'nan%': "
+            "write a percentage such as '25%' or a fraction such as '1/4'."
+        ],
     ),
     # non-string names used to crash the duplicate check (TypeError when
     # joining ints) before validation ran, or be reported as missing
@@ -574,6 +632,345 @@ BAD_CONFIGS = {
             allocation: {commodities: [{commodity: AAA, target: 100%}]}
         """,
         ["portfolio #1: non-string 'name': '['a', 'b']'. Quote it."],
+    ),
+    # a bare number reads as 1% or as 100% alike, so it is refused everywhere
+    "target_bare_number": (
+        """\
+        portfolios:
+          - name: p1
+            accounts: ["Assets:X"]
+            allocation: {commodities: [{commodity: AAA, target: 100}]}
+        """,
+        [
+            "portfolio 'p1': commodity 'AAA' has an invalid target '100': "
+            "it has no unit; write '100%' or a fraction such as '1/4'.",
+            "portfolio 'p1': commodity target allocation sums to 0%, expected 100%.",
+        ],
+    ),
+    "band_bare_number": (
+        """\
+        portfolios:
+          - name: p1
+            accounts: ["Assets:X"]
+            divergence-threshold: {of-portfolio: 5}
+            allocation: {commodities: [{commodity: AAA, target: 100%}]}
+        """,
+        [
+            "portfolio 'p1': invalid divergence-threshold of-portfolio '5': "
+            "it has no unit; write '5%' or a fraction such as '1/4'."
+        ],
+    ),
+    "fraction_out_of_range": (
+        """\
+        portfolios:
+          - name: p1
+            accounts: ["Assets:X"]
+            allocation: {commodities: [{commodity: AAA, target: 3/2}]}
+        """,
+        [
+            "portfolio 'p1': commodity 'AAA' target '3/2' is out of range [0%, 100%].",
+            "portfolio 'p1': commodity target allocation sums to 150%, expected 100%.",
+        ],
+    ),
+    "rest_twice": (
+        """\
+        portfolios:
+          - name: p1
+            accounts: ["Assets:X"]
+            allocation:
+              commodities:
+                - {commodity: AAA, target: rest}
+                - {commodity: BBB, target: rest}
+        """,
+        [
+            "portfolio 'p1': commodity 'BBB': 'rest' is already the target of "
+            "commodity 'AAA'; use it once per group."
+        ],
+    ),
+    "rest_negative": (
+        """\
+        portfolios:
+          - name: p1
+            accounts: ["Assets:X"]
+            allocation:
+              classes:
+                - {asset-class: stocks, target: 2/3}
+                - {asset-class: bonds, target: 1/2}
+                - {asset-class: gold, target: rest}
+        """,
+        [
+            "portfolio 'p1': class 'gold' has target 'rest', but the other class "
+            "targets already sum to ~116.67%."
+        ],
+    ),
+    # 'rest' cannot be worked out next to a target that could not be read: the
+    # target is reported, and the sum is not, as it would only be noise
+    "rest_beside_a_bad_target": (
+        """\
+        portfolios:
+          - name: p1
+            accounts: ["Assets:X"]
+            allocation:
+              commodities:
+                - {commodity: AAA, target: 60}
+                - {commodity: BBB, target: rest}
+        """,
+        [
+            "portfolio 'p1': commodity 'AAA' has an invalid target '60': "
+            "it has no unit; write '60%' or a fraction such as '1/4'."
+        ],
+    ),
+    "subclass_sum_names_its_group": (
+        """\
+        portfolios:
+          - name: p1
+            accounts: ["Assets:X"]
+            allocation:
+              classes:
+                - asset-class: stocks
+                  target: 100%
+                  classes:
+                    - {asset-class: "stocks:world", target: 1/2}
+                    - {asset-class: "stocks:emerging", target: 1/3}
+        """,
+        [
+            "portfolio 'p1': class target allocation under 'stocks' sums to "
+            "~83.33%, expected 100%."
+        ],
+    ),
+    "subclass_outside_its_parent": (
+        """\
+        portfolios:
+          - name: p1
+            accounts: ["Assets:X"]
+            allocation:
+              classes:
+                - asset-class: stocks
+                  target: 100%
+                  classes:
+                    - {asset-class: "stocks:world", target: 1/2}
+                    - {asset-class: "bonds:world", target: 1/2}
+        """,
+        [
+            "portfolio 'p1': class 'bonds:world' is not under its parent 'stocks'; "
+            "name it 'stocks:...', or 'stocks' for a catch-all."
+        ],
+    ),
+    # a prefix is not enough: 'stocksx' is not under 'stocks'
+    "subclass_sharing_a_prefix_only": (
+        """\
+        portfolios:
+          - name: p1
+            accounts: ["Assets:X"]
+            allocation:
+              classes:
+                - asset-class: stocks
+                  target: 100%
+                  classes: [{asset-class: stocksx, target: 100%}]
+        """,
+        [
+            "portfolio 'p1': class 'stocksx' is not under its parent 'stocks'; "
+            "name it 'stocks:...', or 'stocks' for a catch-all."
+        ],
+    ),
+    "subclasses_empty": (
+        """\
+        portfolios:
+          - name: p1
+            accounts: ["Assets:X"]
+            allocation:
+              classes:
+                - asset-class: stocks
+                  target: 100%
+                  classes: []
+        """,
+        ["portfolio 'p1': class 'stocks' has empty 'classes'."],
+    ),
+    "subclasses_not_a_list": (
+        """\
+        portfolios:
+          - name: p1
+            accounts: ["Assets:X"]
+            allocation:
+              classes:
+                - asset-class: stocks
+                  target: 100%
+                  classes: {asset-class: "stocks:world", target: 100%}
+        """,
+        ["portfolio 'p1': class 'stocks': 'classes' is not a list."],
+    ),
+    "catch_all_with_subclasses": (
+        """\
+        portfolios:
+          - name: p1
+            accounts: ["Assets:X"]
+            allocation:
+              classes:
+                - asset-class: stocks
+                  target: 100%
+                  classes:
+                    - {asset-class: "stocks:world", target: 1/2}
+                    - asset-class: stocks
+                      target: rest
+                      classes: [{asset-class: "stocks:japan", target: 100%}]
+        """,
+        [
+            "portfolio 'p1': class 'stocks' is the catch-all of its parent, so it "
+            "cannot have 'classes' of its own."
+        ],
+    ),
+    # two buckets for the same commodities, in different branches of the tree
+    "leaf_twice_in_the_tree": (
+        """\
+        portfolios:
+          - name: p1
+            accounts: ["Assets:X"]
+            allocation:
+              classes:
+                - {asset-class: "stocks:europe", target: 10%}
+                - asset-class: stocks
+                  target: 90%
+                  classes:
+                    - {asset-class: "stocks:europe", target: 1/3}
+                    - {asset-class: stocks, target: rest}
+        """,
+        ["portfolio 'p1': class 'stocks:europe' is targeted twice in the class tree."],
+    ),
+    "duplicate_subclass": (
+        """\
+        portfolios:
+          - name: p1
+            accounts: ["Assets:X"]
+            allocation:
+              classes:
+                - asset-class: stocks
+                  target: 100%
+                  classes:
+                    - {asset-class: "stocks:world", target: 1/2}
+                    - {asset-class: "stocks:world", target: 1/2}
+        """,
+        ["portfolio 'p1': duplicate class 'stocks:world'."],
+    ),
+    # 'stocks:a:z' would be a bucket of its own, left out of the 'stocks' figures
+    "class_outside_its_split": (
+        """\
+        portfolios:
+          - name: p1
+            accounts: ["Assets:X"]
+            allocation:
+              classes:
+                - asset-class: stocks
+                  target: 100%
+                  classes:
+                    - {asset-class: "stocks:a", target: 1/2}
+                    - {asset-class: "stocks:b", target: 1/2}
+                - {asset-class: "stocks:a:z", target: 0%}
+        """,
+        [
+            "portfolio 'p1': class 'stocks:a:z' is outside class 'stocks', which is "
+            "split into sub-classes; move it under 'stocks'."
+        ],
+    ),
+    "class_outside_a_nested_split": (
+        """\
+        portfolios:
+          - name: p1
+            accounts: ["Assets:X"]
+            allocation:
+              classes:
+                - asset-class: stocks
+                  target: 100%
+                  classes:
+                    - asset-class: "stocks:a"
+                      target: 1/2
+                      classes:
+                        - {asset-class: "stocks:a:x", target: 1/2}
+                        - {asset-class: "stocks:a", target: rest}
+                    - {asset-class: "stocks:a:y", target: rest}
+        """,
+        [
+            "portfolio 'p1': class 'stocks:a:y' is outside class 'stocks:a', which is "
+            "split into sub-classes; move it under 'stocks:a'."
+        ],
+    ),
+    "split_twice": (
+        """\
+        portfolios:
+          - name: p1
+            accounts: ["Assets:X"]
+            allocation:
+              classes:
+                - asset-class: stocks
+                  target: 50%
+                  classes:
+                    - asset-class: "stocks:a"
+                      target: 100%
+                      classes:
+                        - {asset-class: "stocks:a:x", target: 100%}
+                - asset-class: "stocks:a"
+                  target: 50%
+                  classes:
+                    - {asset-class: "stocks:a:y", target: 100%}
+        """,
+        [
+            "portfolio 'p1': class 'stocks:a' is targeted twice in the class tree.",
+            "portfolio 'p1': class 'stocks:a:y' is outside class 'stocks', which is "
+            "split into sub-classes; move it under 'stocks'.",
+        ],
+    ),
+    # one pass reports them all: a bad target does not hide its sub-classes
+    "subclass_errors_under_a_bad_target": (
+        """\
+        portfolios:
+          - name: p1
+            accounts: ["Assets:X"]
+            allocation:
+              classes:
+                - asset-class: stocks
+                  target: 60
+                  classes:
+                    - {asset-class: "stocks:a", target: 1/0}
+                    - {asset-class: stocks, target: rest}
+                - {asset-class: bonds, target: 40%}
+        """,
+        [
+            "portfolio 'p1': class 'stocks' has an invalid target '60': it has no "
+            "unit; write '60%' or a fraction such as '1/4'.",
+            "portfolio 'p1': class target allocation sums to 40%, expected 100%.",
+            "portfolio 'p1': class 'stocks:a' has an invalid target '1/0': its "
+            "denominator is zero.",
+        ],
+    ),
+    # 'rest' is a keyword, spelled one way only
+    "rest_capitalized": (
+        """\
+        portfolios:
+          - name: p1
+            accounts: ["Assets:X"]
+            allocation:
+              classes:
+                - {asset-class: stocks, target: 60%}
+                - {asset-class: bonds, target: Rest}
+        """,
+        [
+            "portfolio 'p1': class 'bonds' has an invalid target 'Rest': write it "
+            "'rest', in lower case.",
+            "portfolio 'p1': class target allocation sums to 60%, expected 100%.",
+        ],
+    ),
+    # sub-classes are a class thing: a commodity has no hierarchy to split
+    "subcommodities": (
+        """\
+        portfolios:
+          - name: p1
+            accounts: ["Assets:X"]
+            allocation:
+              commodities:
+                - commodity: AAA
+                  target: 100%
+                  classes: [{asset-class: stocks, target: 100%}]
+        """,
+        ["portfolio 'p1': commodity 'AAA' has unknown key(s): 'classes'."],
     ),
 }
 
@@ -785,3 +1182,198 @@ def test_minimal_split_max_trades_caps_the_commodities_used():
         Decimal("10"), members, {}, Decimal("100"), {}, max_trades=1
     )
     assert len(assignments) == 1
+
+
+NESTED = """\
+    portfolios:
+      - name: p1
+        accounts: ["Assets:X"]
+        allocation:
+          commodities:
+            - {commodity: AAA, target: rest}
+            - {commodity: BBB, target: 1/4}
+          classes:
+            - asset-class: stocks
+              target: 60%
+              divergence-threshold: {of-portfolio: 2%}
+              classes:
+                - asset-class: "stocks:factors"
+                  target: 1/3
+                  divergence-threshold: {of-target: 10%}
+                - {asset-class: "stocks:emerging", target: 1/12}
+                - {asset-class: "stocks:europe", target: 1/12}
+                - {asset-class: stocks, target: rest}
+            - {asset-class: bonds, target: 20%}
+            - {asset-class: gold, target: rest}
+"""
+
+
+def test_nested_classes_flatten_to_absolute_leaves():
+    [portfolio] = load(NESTED, require_target_sum=True).portfolios
+    assert portfolio.class_targets == {
+        "stocks:factors": Decimal(20),
+        "stocks:emerging": Decimal(5),
+        "stocks:europe": Decimal(5),
+        "stocks": Decimal(30),
+        "bonds": Decimal(20),
+        "gold": Decimal(20),
+    }
+    assert target_sum(portfolio.class_targets) == (Decimal(100), True)
+    # only the leaves' own bands: the inner 'stocks' keeps its band in the tree
+    assert portfolio.class_bands == {"stocks:factors": Band(of_target=Decimal(10))}
+
+
+def test_rest_in_the_commodities_block():
+    [portfolio] = load(NESTED).portfolios
+    assert portfolio.commodity_targets == {"AAA": Decimal(75), "BBB": Decimal(25)}
+
+
+def test_class_tree_keeps_shares_ids_and_catch_alls():
+    [portfolio] = load(NESTED).portfolios
+    rows = [
+        (node.node_id, depth, node.share, node.target_pct, node.catch_all)
+        for node, depth in iter_nodes(portfolio.class_tree)
+    ]
+    assert rows == [
+        ("stocks", 0, Fraction(3, 5), Decimal(60), False),
+        ("stocks/stocks:factors", 1, Fraction(1, 3), Decimal(20), False),
+        ("stocks/stocks:emerging", 1, Fraction(1, 12), Decimal(5), False),
+        ("stocks/stocks:europe", 1, Fraction(1, 12), Decimal(5), False),
+        ("stocks/stocks", 1, Fraction(1, 2), Decimal(30), True),
+        ("bonds", 0, Fraction(1, 5), Decimal(20), False),
+        ("gold", 0, Fraction(1, 5), Decimal(20), False),
+    ]
+    stocks = portfolio.class_tree[0]
+    assert not stocks.is_leaf
+    assert stocks.band == Band(of_portfolio=Decimal(2))
+    assert [leaf.asset_class for leaf in stocks.leaves()] == [
+        "stocks:factors",
+        "stocks:emerging",
+        "stocks:europe",
+        "stocks",
+    ]
+    values = {"stocks:factors": Decimal(10), "stocks": Decimal(5), "bonds": Decimal(7)}
+    assert stocks.value(values) == Decimal(15)
+
+
+def test_catch_all_holds_what_no_sibling_claims():
+    [portfolio] = load(NESTED).portfolios
+    members, unconfigured = bucket_commodities(
+        {"W": Decimal(1), "J": Decimal(1), "F": Decimal(1), "B": Decimal(1)},
+        {"W": "stocks:world", "J": "stocks:japan", "F": "stocks:factors:value"},
+        list(portfolio.class_targets),
+    )
+    assert members["stocks"] == {"W": Decimal(1), "J": Decimal(1)}
+    assert members["stocks:factors"] == {"F": Decimal(1)}
+    assert [commodity for commodity, _, _ in unconfigured] == ["B"]
+
+
+def test_rest_on_a_named_child_leaves_the_others_untargeted():
+    [portfolio] = load(
+        """\
+        portfolios:
+          - name: p1
+            accounts: ["Assets:X"]
+            allocation:
+              classes:
+                - asset-class: stocks
+                  target: 100%
+                  classes:
+                    - {asset-class: "stocks:factors", target: 1/4}
+                    - {asset-class: "stocks:world", target: rest}
+        """,
+        require_target_sum=True,
+    ).portfolios
+    assert portfolio.class_targets == {
+        "stocks:factors": Decimal(25),
+        "stocks:world": Decimal(75),
+    }
+    _members, unconfigured = bucket_commodities(
+        {"J": Decimal(1)}, {"J": "stocks:japan"}, list(portfolio.class_targets)
+    )
+    assert [commodity for commodity, _, _ in unconfigured] == ["J"]
+
+
+def test_flat_classes_are_a_tree_of_depth_one():
+    portfolio = load(VALID).portfolios[0]
+    assert [(n.node_id, d, n.is_leaf) for n, d in iter_nodes(portfolio.class_tree)] == [
+        ("stocks", 0, True),
+        ("bonds", 0, True),
+    ]
+
+
+def test_class_nodes_of_a_config_built_without_a_tree():
+    portfolio = PortfolioConfig(
+        name="p",
+        accounts=[],
+        class_targets={"stocks": Decimal(60), "bonds": Decimal(40)},
+        class_bands={"bonds": Band(of_target=Decimal(10))},
+    )
+    nodes = portfolio.class_nodes()
+    assert [(n.node_id, n.share, n.target_pct) for n in nodes] == [
+        ("stocks", Fraction(3, 5), Decimal(60)),
+        ("bonds", Fraction(2, 5), Decimal(40)),
+    ]
+    assert nodes[1].band == Band(of_target=Decimal(10))
+    assert not PortfolioConfig(name="p", accounts=[]).class_nodes()
+
+
+def test_subclass_sum_is_not_an_error_by_default():
+    text = """\
+        portfolios:
+          - name: p1
+            accounts: ["Assets:X"]
+            allocation:
+              classes:
+                - asset-class: stocks
+                  target: 100%
+                  classes: [{asset-class: "stocks:world", target: 90%}]
+    """
+    [portfolio] = load(text).portfolios
+    # the leaves fall short of the portfolio, which is how a report flags it
+    assert target_sum(portfolio.class_targets) == (Decimal(90), False)
+
+
+def test_rounded_percentages_sum_within_tolerance():
+    [portfolio] = load(
+        """\
+        portfolios:
+          - name: p1
+            accounts: ["Assets:X"]
+            allocation:
+              classes:
+                - {asset-class: a, target: 33.33%}
+                - {asset-class: b, target: 33.33%}
+                - {asset-class: c, target: 33.33%}
+        """,
+        require_target_sum=True,
+    ).portfolios
+    assert sum(portfolio.class_targets.values()) == Decimal("99.99")
+
+
+def test_fractional_bands():
+    config = load(
+        """\
+        divergence-threshold: {of-portfolio: 1/20, of-target: 1/4}
+        portfolios:
+          - name: p1
+            accounts: ["Assets:X"]
+            allocation: {commodities: [{commodity: AAA, target: 100%}]}
+        """
+    )
+    assert config.default_band == Band(Decimal(5), Decimal(25))
+
+
+def test_resolve_node_thresholds_covers_inner_nodes():
+    [portfolio] = load(NESTED).portfolios
+    thresholds = resolve_node_thresholds(portfolio, DEFAULT_BAND)
+    # stocks: its own of-portfolio 2 beats 25% of 60 = 15
+    assert thresholds["stocks"] == Decimal(2)
+    # not inherited: factors gets its own of-target over the portfolio's 5/25
+    assert thresholds["stocks/stocks:factors"] == Decimal(2)  # 10% of 20
+    assert thresholds["stocks/stocks:emerging"] == Decimal("1.25")  # 25% of 5
+    assert thresholds["stocks/stocks"] == Decimal(5)  # min(5, 25% of 30)
+    # a leaf gets the same threshold from either resolver
+    leaves = resolve_item_thresholds(portfolio, "class", DEFAULT_BAND)
+    assert leaves["stocks:factors"] == thresholds["stocks/stocks:factors"]
+    assert leaves["stocks"] == thresholds["stocks/stocks"]
